@@ -1,6 +1,9 @@
 from __future__ import annotations
 from kirin import ir
 from kirin.dialects import cf, func, py
+from kirin.dialects.ilist import stmts as ilist_stmts
+from kirin.dialects.py import cmp as py_cmp
+from kirin.dialects.py import iterable as py_iterable
 from atom_vm.compiler.bytecode import (
     BatchQpuBlock,
     BytecodeModule,
@@ -15,15 +18,16 @@ from atom_vm.compiler.bytecode import (
 from atom_vm.compiler.dialect import Gate1Q, Gate2Q, Loss, Measure, Reload
 from typing import Union
 
+NONE_SENTINEL = -2147483648
 
 BINOP_MAP: dict[str, CpuOpcode] = {
     "add": CpuOpcode.ADD,
     "sub": CpuOpcode.SUB,
-    "bit_and": CpuOpcode.AND,
-    "bit_or": CpuOpcode.OR,
-    "bit_xor": CpuOpcode.XOR,
+    "bitand": CpuOpcode.AND,
+    "bitor": CpuOpcode.OR,
+    "bitxor": CpuOpcode.XOR,
     "eq": CpuOpcode.CMP_EQ,
-    "not_eq": CpuOpcode.CMP_NEQ,
+    "ne": CpuOpcode.CMP_NEQ,
     "lt": CpuOpcode.CMP_LT,
     "lte": CpuOpcode.CMP_LE,
 }
@@ -44,6 +48,7 @@ def lower_to_bytecode(
 
     reg_map: dict[ir.SSAValue, int] = {}
     const_ints: dict[ir.SSAValue, int] = {}
+    iter_state: dict[ir.SSAValue, tuple[int, int, int]] = {}
     next_reg = 0
 
     def alloc_reg(val: ir.SSAValue | None = None) -> int:
@@ -148,9 +153,10 @@ def lower_to_bytecode(
             # --- Classical Python Dialect Statements
             elif isinstance(stmt, py.Constant):
                 raw = stmt.value.unwrap()
-                if isinstance(raw, (int, bool)):
-                    val_int = int(raw)
-                    const_ints[stmt.result] = val_int
+                if isinstance(raw, (int, bool)) or raw is None:
+                    val_int = NONE_SENTINEL if raw is None else int(raw)
+                    if raw is not None:
+                        const_ints[stmt.result] = val_int
                     dst = alloc_reg(stmt.result)
                     instructions.append(CpuOp(CpuOpcode.LOAD_IMM, dst=dst, imm=val_int))
             elif stmt.name in BINOP_MAP:
@@ -171,6 +177,41 @@ def lower_to_bytecode(
                 val_r = alloc_reg(stmt.value)
                 instructions.append(CpuOp(CpuOpcode.NOT, dst=dst, src1=val_r))
 
+
+            elif isinstance(stmt, ilist_stmts.Range):
+                start_r = alloc_reg(stmt.args[0])
+                stop_r = alloc_reg(stmt.args[1])
+                step_r = alloc_reg(stmt.args[2])
+                iter_state[stmt.results[0]] = (start_r, stop_r, step_r)
+
+            elif isinstance(stmt, py_iterable.Iter):
+                start_r, stop_r, step_r = iter_state[stmt.args[0]]
+                cur_r = alloc_reg()
+                instructions.append(CpuOp(CpuOpcode.MOV, dst=cur_r, src1=start_r))
+                iter_state[stmt.results[0]] = (cur_r, stop_r, step_r)
+
+            elif isinstance(stmt, py_iterable.Next):
+                flush_qpu_buffer()
+                cur_r, stop_r, step_r = iter_state[stmt.args[0]]
+                res_r = alloc_reg(stmt.results[0])
+                cond_r = alloc_reg()
+
+                # Inline bounds check: if cur < stop -> yield cur & advance; else yield NONE_SENTINEL
+                base = len(instructions)
+                instructions.append(CpuOp(CpuOpcode.CMP_LT, dst=cond_r, src1=cur_r, src2=stop_r))  # base + 0
+                instructions.append(CpuOp(CpuOpcode.JMP_IF, src1=cond_r, target=base + 4))         # base + 1
+                instructions.append(CpuOp(CpuOpcode.LOAD_IMM, dst=res_r, imm=NONE_SENTINEL))       # base + 2
+                instructions.append(CpuOp(CpuOpcode.JMP, target=base + 6))                         # base + 3
+                instructions.append(CpuOp(CpuOpcode.MOV, dst=res_r, src1=cur_r))                   # base + 4
+                instructions.append(CpuOp(CpuOpcode.ADD, dst=cur_r, src1=cur_r, src2=step_r))      # base + 5
+
+            elif isinstance(stmt, py_cmp.Is):
+                lhs_r = alloc_reg(stmt.args[0])
+                rhs_r = alloc_reg(stmt.args[1])
+                dst_r = alloc_reg(stmt.results[0])
+                instructions.append(CpuOp(CpuOpcode.CMP_EQ, dst=dst_r, src1=lhs_r, src2=rhs_r))
+
+            
             # --- Control Flow and Terminators ---
             elif isinstance(stmt, cf.Branch):
                 flush_qpu_buffer()
@@ -189,12 +230,16 @@ def lower_to_bytecode(
                 emit_block_moves(stmt.else_arguments, stmt.else_successor)
                 else_idx = len(instructions)
                 instructions.append(CpuOp(CpuOpcode.JMP, target=0))
-                pending_jumps.append((else_idx, stmt.else_successor, CpuOpcode.JMP_IF, -1))
+                pending_jumps.append((else_idx, stmt.else_successor, CpuOpcode.JMP, -1))
             elif isinstance(stmt, func.Return):
                 flush_qpu_buffer()
                 if stmt.value is not None and stmt.value in reg_map:
                     output_regs["ret"] = reg_map[stmt.value]
                 instructions.append(CpuOp(CpuOpcode.HALT))
+            else:
+                raise NotImplementedError(
+                    f"Unhandled Kirin IR statement in lowering: {type(stmt).__name__} (name={stmt.name!r})"
+                )
 
         flush_qpu_buffer()
 

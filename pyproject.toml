@@ -23,3 +23,14 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["atom_vm"]
+
+[tool.pytest.ini_options]
+addopts = "--cov=atom_vm --cov-branch --cov-report=term-missing --cov-fail-under=85"
+
+[tool.coverage.run]
+branch = true
+source = ["atom_vm"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
