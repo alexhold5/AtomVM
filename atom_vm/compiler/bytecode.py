@@ -6,12 +6,21 @@ from typing import Union
 
 class CpuOpcode(Enum):
     """Classical control-flow and register opcodes executed by the Virtual CPU"""
-    LOAD_IMM = auto()   # reg[dst] = imm
-    XOR = auto()        # reg[dst] = reg[src1] ^ reg[src2] (for parity checks)
-    CMP_EQ = auto()     # reg[dst] = int(reg[src1] == imm)
-    JMP = auto()        # pc = target
-    JMP_IF = auto()     # if reg[src1] != 0: pc = target
-    HALT = auto()       # terminate shot execution
+    LOAD_IMM = auto()
+    MOV = auto()
+    ADD = auto()
+    SUB = auto()
+    AND = auto()
+    OR = auto()
+    XOR = auto()
+    NOT = auto()
+    CMP_EQ = auto()
+    CMP_NEQ = auto()
+    CMP_LT = auto()
+    CMP_LE = auto()
+    JMP = auto()
+    JMP_IF = auto()
+    HALT = auto()
 
 
 @dataclass(frozen=True) # instructions represent static compiled code
@@ -20,8 +29,8 @@ class CpuOp:
     opcode: CpuOpcode
     dst: int = 0
     src1: int = 0
-    src2: int = 0
-    imm: int = 0
+    src2: int | None = None
+    imm: int | None = None
     target: int = 0
 
 

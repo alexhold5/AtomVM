@@ -16,6 +16,22 @@ from atom_vm.compiler.dialect import Gate1Q, Gate2Q, Loss, Measure, Reload
 from typing import Union
 
 
+BINOP_MAP: dict[str, CpuOpcode] = {
+    "add": CpuOpcode.ADD,
+    "sub": CpuOpcode.SUB,
+    "bit_and": CpuOpcode.AND,
+    "bit_or": CpuOpcode.OR,
+    "bit_xor": CpuOpcode.XOR,
+    "eq": CpuOpcode.CMP_EQ,
+    "not_eq": CpuOpcode.CMP_NEQ,
+    "lt": CpuOpcode.CMP_LT,
+    "lte": CpuOpcode.CMP_LE,
+}
+SWAPPED_CMP_MAP: dict[str, CpuOpcode] = {
+    "gt": CpuOpcode.CMP_LT,
+    "gte": CpuOpcode.CMP_LE,
+}
+
 def lower_to_bytecode(
     method: ir.Method,
     *,
@@ -30,12 +46,15 @@ def lower_to_bytecode(
     const_ints: dict[ir.SSAValue, int] = {}
     next_reg = 0
 
-    def alloc_reg(val: ir.SSAValue) -> int:
+    def alloc_reg(val: ir.SSAValue | None = None) -> int:
         nonlocal next_reg
-        if val not in reg_map:
-            reg_map[val] = next_reg
-            next_reg += 1 # currently just incremented indefinitely
-        return reg_map[val]
+        if val is not None and val in reg_map:
+            return reg_map[val]
+        r = next_reg
+        next_reg += 1
+        if val is not None:
+            reg_map[val] = r
+        return r
 
     def resolve_const_int(val: ir.SSAValue) -> int:
         if val in const_ints:
@@ -65,14 +84,28 @@ def lower_to_bytecode(
     output_regs: dict[str, int] = {}
 
     def emit_block_moves(args: tuple[ir.SSAValue, ...], target_block: ir.Block) -> None:
-        for src_val, dst_arg in zip(args, target_block.args):
-            src_r = alloc_reg(src_val)
-            dst_r = alloc_reg(dst_arg)
-            if src_r != dst_r:
-                # Copy via LOAD_IMM + XOR
-                zero_r = next_reg
-                instructions.append(CpuOp(CpuOpcode.LOAD_IMM, dst=zero_r, imm=0))
-                instructions.append(CpuOp(CpuOpcode.XOR, dst=dst_r, src1=src_r, src2=zero_r))
+        # Collect pairs first so parallel copies don't clobber each other in loops
+        moves = [
+            (alloc_reg(arg), alloc_reg(param))
+            for arg, param in zip(args, target_block.args)
+            if alloc_reg(arg) != alloc_reg(param)
+        ]
+        if not moves:
+            return
+        # Stage through temporary regs if any dst is also a src in the same jump
+        dsts = {dst for _, dst in moves}
+        if any(src in dsts for src, _ in moves): # protects against src=dst overwrite
+            temps = []
+            for src, dst in moves:
+                tmp = alloc_reg()
+                instructions.append(CpuOp(CpuOpcode.MOV, dst=tmp, src1=src))
+                temps.append((tmp, dst))
+            for tmp, dst in temps:
+                instructions.append(CpuOp(CpuOpcode.MOV, dst=dst, src1=tmp))
+        else:
+            for src, dst in moves:
+                instructions.append(CpuOp(CpuOpcode.MOV, dst=dst, src1=src))
+
 
     for block in func_op.body.blocks:
         block_starts[block] = len(instructions)
@@ -120,18 +153,23 @@ def lower_to_bytecode(
                     const_ints[stmt.result] = val_int
                     dst = alloc_reg(stmt.result)
                     instructions.append(CpuOp(CpuOpcode.LOAD_IMM, dst=dst, imm=val_int))
-            elif isinstance(stmt, py.Eq):
+            elif stmt.name in BINOP_MAP:
                 flush_qpu_buffer()
-                lhs = alloc_reg(stmt.lhs)
-                rhs_val = alloc_reg(stmt.rhs)
                 dst = alloc_reg(stmt.result)
-                instructions.append(CpuOp(CpuOpcode.CMP_EQ, dst=dst, src1=lhs, imm=rhs_val))
-            elif isinstance(stmt, py.BitXor):
+                lhs_r = alloc_reg(stmt.lhs)
+                rhs_r = alloc_reg(stmt.rhs)
+                instructions.append(CpuOp(BINOP_MAP[stmt.name], dst=dst, src1=lhs_r, src2=rhs_r))
+            elif stmt.name in SWAPPED_CMP_MAP:
                 flush_qpu_buffer()
-                lhs = alloc_reg(stmt.lhs)
-                rhs = alloc_reg(stmt.rhs)
                 dst = alloc_reg(stmt.result)
-                instructions.append(CpuOp(CpuOpcode.XOR, dst=dst, src1=lhs, src2=rhs))                
+                lhs_r = alloc_reg(stmt.lhs)
+                rhs_r = alloc_reg(stmt.rhs)
+                instructions.append(CpuOp(SWAPPED_CMP_MAP[stmt.name], dst=dst, src1=rhs_r, src2=lhs_r))
+            elif stmt.name == "not":
+                flush_qpu_buffer()
+                dst = alloc_reg(stmt.result)
+                val_r = alloc_reg(stmt.value)
+                instructions.append(CpuOp(CpuOpcode.NOT, dst=dst, src1=val_r))
 
             # --- Control Flow and Terminators ---
             elif isinstance(stmt, cf.Branch):

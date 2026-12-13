@@ -116,3 +116,72 @@ def test_kirin_pipeline_and_block_fusion_reduces_dispatches() -> None:
 
     assert avg_disp_fused < avg_disp_unfused
     assert [t.outputs for t in traces_fused] == [t.outputs for t in traces_unfused]
+
+
+def test_extended_cpu_isa_and_bounded_loop():
+    @hybrid
+    def retry_reload_loop() -> int:
+        retries = 0
+        m = 2
+        for _ in range(3):
+            if m == 2:
+                reload(0)
+                loss(0, 0.5)
+                m = measure(0)
+                retries = retries + 1
+        flag = 0
+        if m != 2:
+            flag = 1
+        has_retries_left = retries < 3
+        return (flag | (retries - 1)) + has_retries_left
+
+    opt_ir = run_ssa_optimizations(retry_reload_loop)
+    mod = lower_to_bytecode(opt_ir, num_qubits=1, enable_block_fusion=True)
+
+    ops = [ins.opcode for ins in mod.instructions if isinstance(ins, CpuOp)]
+    assert CpuOpcode.MOV in ops
+    assert CpuOpcode.ADD in ops
+    assert CpuOpcode.CMP_LT in ops
+
+    traces = HybridVM(PPVMBackend(seed=42)).run_shots(mod, shots=50)
+    assert all(t.outputs["ret"] >= 1 for t in traces)
+
+
+def test_gate_and_cycle_idle_loss() -> None:
+    """Post-gate compiler loss and cycle-accurate runtime idle loss must toggle independently."""
+
+    @hybrid
+    def active_and_spectator() -> int:
+        h(0)
+        # Classical work to advance VM cycles before measuring spectator qubit 1
+        x = 1 + 2
+        y = x + 3
+        return measure(1) + (y - y)
+
+    # 1. Noiseless baseline
+    opt_clean = run_ssa_optimizations(active_and_spectator, enable_gate_loss=False)
+    mod_clean = lower_to_bytecode(opt_clean, num_qubits=2, enable_block_fusion=True)
+    traces_clean = HybridVM(PPVMBackend(seed=5), enable_idle_loss=False).run_shots(mod_clean, shots=20)
+    assert all(t.outputs["ret"] in (0, 1) for t in traces_clean)
+
+    # 2. Gate loss only (p_1q=1.0): spectator qubit 1 has no gates, so it is never lost
+    opt_gate = run_ssa_optimizations(
+        active_and_spectator,
+        enable_gate_loss=True,
+        p_1q=1.0,
+    )
+    mod_gate = lower_to_bytecode(opt_gate, num_qubits=2, enable_block_fusion=True)
+    traces_gate = HybridVM(PPVMBackend(seed=5), enable_idle_loss=False).run_shots(mod_gate, shots=20)
+    assert all(t.outputs["ret"] in (0, 1) for t in traces_gate)
+    # Injected gate loss fuses into BatchQpuBlock with zero extra QPU dispatches
+    assert traces_gate[0].qpu_dispatches == traces_clean[0].qpu_dispatches
+
+    # 3. Runtime cycle-accurate idle loss only: extreme vacuum decay erases spectator qubit 1 -> 2
+    vm_idle = HybridVM(
+        PPVMBackend(seed=5),
+        enable_idle_loss=True,
+        cycle_time_s=1.0,
+        vacuum_lifetime_s=1e-6,
+    )
+    traces_idle = vm_idle.run_shots(mod_clean, shots=20)
+    assert all(t.outputs["ret"] == 2 for t in traces_idle)
